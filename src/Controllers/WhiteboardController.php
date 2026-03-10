@@ -22,6 +22,167 @@ class WhiteboardController extends Controller
     }
 
     /**
+     * Inject module-specific Pusher configuration into Laravel's broadcasting system.
+     */
+    protected function injectPusherConfig()
+    {
+        $appService = new \App\Services\ExternalApps\ExternalAppService();
+        $slug = 'interactive-whiteboard';
+        
+        if (!$appService->staticGetModuleEnv($slug, 'PUSHER_APP_KEY')) {
+            return;
+        }
+
+        $autoloadPath = base_path('modules/interactive-whiteboard/vendor/autoload.php');
+        if (file_exists($autoloadPath) && !class_exists('\Pusher\Pusher')) {
+            require $autoloadPath;
+        }
+
+        config(['broadcasting.default' => 'pusher']);
+        config(['broadcasting.connections.pusher' => [
+            'driver'  => 'pusher',
+            'key'     => $appService->staticGetModuleEnv($slug, 'PUSHER_APP_KEY'),
+            'secret'  => $appService->staticGetModuleEnv($slug, 'PUSHER_APP_SECRET'),
+            'app_id'  => $appService->staticGetModuleEnv($slug, 'PUSHER_APP_ID'),
+            'options' => [
+                'cluster'   => $appService->staticGetModuleEnv($slug, 'PUSHER_APP_CLUSTER', 'mt1'),
+                'useTLS'    => true,
+            ],
+        ]]);
+    }
+
+    /**
+     * Handle presence channel authentication for Laravel Echo
+     */
+    public function authenticate(Request $request)
+    {
+        $user = auth()->user();
+        $channelName = $request->channel_name;
+        $socketId = $request->socket_id;
+
+        \Log::info('Whiteboard Auth Request', ['channel' => $channelName, 'user' => $user->id]);
+
+        if (!$this->service->isModuleEnabled()) {
+            \Log::warning('Whiteboard Auth Failed: Module disabled');
+            return response()->json(['message' => 'Module disabled'], 403);
+        }
+
+        // Extract courseId from channel name (presence-whiteboard.{courseId})
+        $courseId = str_replace('presence-whiteboard.', '', $channelName);
+        
+        // Fix for when the prefix is missing or different
+        if ($courseId === $channelName) {
+            $courseId = str_replace('whiteboard.', '', $channelName);
+        }
+
+        // Authorization Logic
+        $isAuthorized = false;
+        $isInstructor = false;
+
+        if ((int) $courseId === 0) {
+            // Sandbox Mode
+            $isAuthorized = true;
+            $isInstructor = true;
+        } else {
+            // Real Course Session
+            $isAuthorized = $this->service->canAccessWhiteboard($user, $courseId);
+            $isInstructor = $this->service->isInstructor($user, $courseId);
+        }
+
+        if (!$isAuthorized) {
+            \Log::warning('Whiteboard Auth Failed: User not authorized', ['user' => $user->id, 'course' => $courseId]);
+            return response()->json(['message' => 'Forbidden'], 403);
+        }
+
+        // Load Pusher SDK
+        $autoloadPath = base_path('modules/interactive-whiteboard/vendor/autoload.php');
+        if (file_exists($autoloadPath) && !class_exists('\Pusher\Pusher')) {
+            require $autoloadPath;
+        }
+
+        // Initialize Pusher directly with module credentials
+        $appService = new \App\Services\ExternalApps\ExternalAppService();
+        $slug = 'interactive-whiteboard';
+        
+        $pusher = new \Pusher\Pusher(
+            $appService->staticGetModuleEnv($slug, 'PUSHER_APP_KEY'),
+            $appService->staticGetModuleEnv($slug, 'PUSHER_APP_SECRET'),
+            $appService->staticGetModuleEnv($slug, 'PUSHER_APP_ID'),
+            [
+                'cluster' => $appService->staticGetModuleEnv($slug, 'PUSHER_APP_CLUSTER', 'mt1'),
+                'useTLS' => true,
+            ]
+        );
+
+        $presenceData = [
+            'id' => $user->id,
+            'name' => $user->full_name,
+            'is_instructor' => $isInstructor
+        ];
+
+        // Generate and return auth response
+        $auth = $pusher->presence_auth($channelName, $socketId, $user->id, $presenceData);
+        
+        return response()->json(json_decode($auth, true));
+    }
+
+    /**
+     * Test connection to Pusher for the configuration script.
+     */
+    public function testConnection(Request $request)
+    {
+        try {
+            $request->validate([
+                'PUSHER_APP_ID' => 'required',
+                'PUSHER_APP_KEY' => 'required',
+                'PUSHER_APP_SECRET' => 'required',
+                'PUSHER_APP_CLUSTER' => 'required',
+            ]);
+
+            $autoloadPath = base_path('modules/interactive-whiteboard/vendor/autoload.php');
+            if (file_exists($autoloadPath) && !class_exists('\Pusher\Pusher')) {
+                require $autoloadPath;
+            }
+
+            // Set up Pusher instance directly
+            $pusher = new \Pusher\Pusher(
+                $request->PUSHER_APP_KEY,
+                $request->PUSHER_APP_SECRET,
+                $request->PUSHER_APP_ID,
+                [
+                    'cluster' => $request->PUSHER_APP_CLUSTER,
+                    'useTLS' => true,
+                ]
+            );
+
+            // Make a simple API call to test credentials
+            $result = $pusher->getChannels();
+
+            if ($result) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Successfully connected to Pusher API. Your credentials are valid.'
+                ]);
+            } else {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Connected to Pusher, but failed to retrieve channels.'
+                ], 400);
+            }
+        } catch (\Pusher\ApiErrorException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Pusher API Error: ' . $e->getMessage()
+            ], 400);
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Connection Error: ' . $e->getMessage()
+            ], 400);
+        }
+    }
+
+    /**
      * Load the whiteboard session page for a course.
      */
     public function session($courseId)
@@ -59,6 +220,8 @@ class WhiteboardController extends Controller
         $user = auth()->user();
         $courseId = $request->input('course_id');
 
+        $this->injectPusherConfig();
+
         if (!$this->service->isModuleEnabled()) {
             return response()->json(['error' => 'Module not available'], 403);
         }
@@ -90,6 +253,8 @@ class WhiteboardController extends Controller
     {
         $user = auth()->user();
         $courseId = $request->input('course_id');
+
+        $this->injectPusherConfig();
 
         if (!$this->service->isInstructor($user, $courseId)) {
             return response()->json(['error' => 'Only instructors can toggle collaborative mode'], 403);

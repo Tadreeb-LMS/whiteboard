@@ -313,19 +313,19 @@
 
         // ===== Configuration =====
         const CONFIG = {
-            courseId: {{ $courseId }},
-            userId: {{ $user->id }},
-            userName: @json($user->full_name),
+            userId: {{ $user->id ?? 0 }},
+            userName: '{{ addslashes($user->full_name ?? "Guest") }}',
+            courseId: '{{ $courseId }}',
             isInstructor: {{ $isInstructor ? 'true' : 'false' }},
             canDraw: {{ $canDraw ? 'true' : 'false' }},
             isCollabMode: {{ $isCollabMode ? 'true' : 'false' }},
-            csrfToken: '{{ csrf_token() }}',
-            broadcastUrl: '{{ url("external-apps/whiteboard/broadcast") }}',
             toggleCollabUrl: '{{ url("external-apps/whiteboard/toggle-collab") }}',
-            pusherKey: '{{ env("PUSHER_APP_KEY", "") }}',
-            pusherCluster: '{{ env("PUSHER_APP_CLUSTER", "mt1") }}',
-            authEndpoint: '{{ url("/broadcasting/auth") }}',
+            broadcastUrl: '{{ url("external-apps/whiteboard/broadcast") }}',
             saveSnapshotUrl: '{{ url("external-apps/whiteboard/save-snapshot") }}',
+            pusherKey: '{{ \App\Services\ExternalApps\ExternalAppService::staticGetModuleEnv("interactive-whiteboard", "PUSHER_APP_KEY", "") }}',
+            pusherCluster: '{{ \App\Services\ExternalApps\ExternalAppService::staticGetModuleEnv("interactive-whiteboard", "PUSHER_APP_CLUSTER", "mt1") }}',
+            authEndpoint: '{{ url("external-apps/whiteboard/broadcasting/auth") }}',
+            csrfToken: '{{ csrf_token() }}'
         };
 
         // ===== State =====
@@ -839,11 +839,17 @@
             // Save as PNG (download locally + save to server)
             document.getElementById('wbSave').addEventListener('click', () => {
                 const dataURL = canvas.toDataURL({ format: 'png', quality: 1 });
-                // Download locally
-                const link = document.createElement('a');
-                link.download = 'whiteboard_{{ $course->id }}_' + Date.now() + '.png';
-                link.href = dataURL;
-                link.click();
+                
+                // Only download locally if NOT in test mode (courseId != 0)
+                if (CONFIG.courseId != '0') {
+                    const link = document.createElement('a');
+                    link.download = 'whiteboard_' + CONFIG.courseId + '_' + Date.now() + '.png';
+                    link.href = dataURL;
+                    link.click();
+                } else {
+                    console.log('Test session: Skipping local download, saving to server only.');
+                }
+                
                 // Also save snapshot to server
                 snapshotSaved = false;
                 saveSnapshotToServer(false);
